@@ -1,0 +1,1019 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Gorilla Shutdown - Zona de Prueba VR</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #05070b;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    }
+    #vr-overlay {
+      background: radial-gradient(circle at 50% 35%, rgba(14, 116, 144, 0.28), rgba(2, 6, 23, 0.92));
+      backdrop-filter: blur(8px);
+    }
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body class="relative w-full h-full select-none">
+
+  <!-- Contenedor WebGL / WebXR -->
+  <div id="scene-container" class="w-full h-full"></div>
+
+  <!-- Interfaz mínima solo para entrar en VR (100% VR nativo) -->
+  <div id="vr-overlay" class="absolute inset-0 flex flex-col items-center justify-center p-6 text-center z-20">
+    <div class="max-w-md w-full rounded-2xl border border-sky-400/30 bg-slate-950/80 p-8 shadow-2xl">
+      <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-sky-500/15 border border-sky-400/40 text-sky-300 text-xs font-semibold tracking-widest uppercase mb-4">
+        WebXR // Meta Quest
+      </div>
+      <h1 class="text-3xl font-black tracking-tight text-white mb-2">
+        GORILLA <span class="text-sky-400">SHUTDOWN</span>
+      </h1>
+      <p class="text-slate-300 text-sm mb-6 leading-relaxed">
+        Zona de Prueba VR con locomoción estilo <strong>Gorilla Tag</strong>, selección física de equipo, armas a 1 o 2 manos con <strong>Grip</strong>, recarga automática y con botón <strong>B</strong>, y giro <strong>Snap / Smooth Turn</strong>.
+      </p>
+      <button id="vr-btn" class="w-full py-4 px-6 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-400 text-slate-950 font-black text-base tracking-wide uppercase shadow-lg shadow-sky-500/30 active:scale-95 transition">
+        Entrar en VR
+      </button>
+      <p id="vr-status" class="mt-4 text-xs text-slate-400">
+        Verificando soporte WebXR...
+      </p>
+    </div>
+  </div>
+
+  <!-- Mensaje flotante discreto (sin alert) -->
+  <div id="toast" class="pointer-events-none hidden fixed bottom-6 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-xl bg-slate-900/90 border border-sky-400/40 text-sky-200 text-xs font-semibold shadow-xl"></div>
+
+  <script>
+  (() => {
+    'use strict';
+
+    // Utilidad de aviso sin usar alert()
+    const toastEl = document.getElementById('toast');
+    let toastTimer = null;
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.remove('hidden');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2800);
+    }
+
+    // ---------------------------------------------------------
+    // 1. AUDIO PROCEDURAL (Web Audio API sin URLs externas)
+    // ---------------------------------------------------------
+    const AudioFX = (() => {
+      let ctx = null;
+      function ensure() {
+        if (!ctx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (AC) ctx = new AC();
+        }
+        if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+        return ctx;
+      }
+
+      function noiseBuffer(duration = 0.25) {
+        const c = ensure();
+        const len = Math.floor(c.sampleRate * duration);
+        const buf = c.createBuffer(1, len, c.sampleRate);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+        return buf;
+      }
+
+      return {
+        unlock() { ensure(); },
+        playShot(type) {
+          const c = ensure(); if (!c) return;
+          const now = c.currentTime;
+          // Ruido de disparo
+          const src = c.createBufferSource();
+          src.buffer = noiseBuffer(type === 'shotgun' ? 0.34 : (type === 'pistol' ? 0.16 : 0.11));
+          const filter = c.createBiquadFilter();
+          filter.type = 'bandpass';
+          filter.frequency.setValueAtTime(type === 'shotgun' ? 680 : (type === 'pistol' ? 1150 : 1550), now);
+          filter.Q.value = type === 'shotgun' ? 0.7 : 1.1;
+          const g = c.createGain();
+          const peak = type === 'shotgun' ? 0.55 : (type === 'pistol' ? 0.34 : 0.24);
+          g.gain.setValueAtTime(peak, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + (type === 'shotgun' ? 0.3 : 0.14));
+          src.connect(filter).connect(g).connect(c.destination);
+          src.start(now);
+
+          // Golpe grave
+          const osc = c.createOscillator();
+          const og = c.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(type === 'shotgun' ? 130 : (type === 'pistol' ? 190 : 230), now);
+          osc.frequency.exponentialRampToValueAtTime(38, now + 0.12);
+          og.gain.setValueAtTime(type === 'shotgun' ? 0.45 : 0.25, now);
+          og.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+          osc.connect(og).connect(c.destination);
+          osc.start(now); osc.stop(now + 0.15);
+        },
+        playGrab() {
+          const c = ensure(); if (!c) return;
+          const now = c.currentTime;
+          const osc = c.createOscillator();
+          const g = c.createGain();
+          osc.type = 'square';
+          osc.frequency.setValueAtTime(320, now);
+          osc.frequency.exponentialRampToValueAtTime(580, now + 0.055);
+          g.gain.setValueAtTime(0.08, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+          osc.connect(g).connect(c.destination);
+          osc.start(now); osc.stop(now + 0.075);
+        },
+        playReload(step = 0) {
+          const c = ensure(); if (!c) return;
+          const now = c.currentTime;
+          const freqs = [240, 420, 660];
+          const osc = c.createOscillator();
+          const g = c.createGain();
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(freqs[step % 3], now);
+          osc.frequency.exponentialRampToValueAtTime(freqs[step % 3] * 1.35, now + 0.07);
+          g.gain.setValueAtTime(0.07, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+          osc.connect(g).connect(c.destination);
+          osc.start(now); osc.stop(now + 0.09);
+        },
+        playHandImpact(speed = 1) {
+          const c = ensure(); if (!c) return;
+          const now = c.currentTime;
+          const vol = Math.min(0.28, 0.04 + speed * 0.06);
+          const osc = c.createOscillator();
+          const g = c.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(110 + Math.min(80, speed * 25), now);
+          osc.frequency.exponentialRampToValueAtTime(42, now + 0.08);
+          g.gain.setValueAtTime(vol, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+          osc.connect(g).connect(c.destination);
+          osc.start(now); osc.stop(now + 0.1);
+        },
+        playSelect() {
+          const c = ensure(); if (!c) return;
+          const now = c.currentTime;
+          [520, 780].forEach((f, i) => {
+            const osc = c.createOscillator();
+            const g = c.createGain();
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(f, now + i * 0.06);
+            g.gain.setValueAtTime(0.11, now + i * 0.06);
+            g.gain.exponentialRampToValueAtTime(0.001, now + i * 0.06 + 0.14);
+            osc.connect(g).connect(c.destination);
+            osc.start(now + i * 0.06); osc.stop(now + i * 0.06 + 0.15);
+          });
+        }
+      };
+    })();
+
+    // ---------------------------------------------------------
+    // 2. TEXTURAS PROCEDURALES PBR (mate, sin look de plástico)
+    // ---------------------------------------------------------
+    function makeConcreteTextures() {
+      const size = 512;
+      const c = document.createElement('canvas'); c.width = c.height = size;
+      const g = c.getContext('2d');
+      g.fillStyle = '#2d333b'; g.fillRect(0, 0, size, size);
+      for (let i = 0; i < 6000; i++) {
+        const x = Math.random() * size, y = Math.random() * size;
+        const v = 35 + Math.floor(Math.random() * 32);
+        g.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
+        g.fillRect(x, y, 2, 2);
+      }
+      g.strokeStyle = 'rgba(15,18,22,0.55)'; g.lineWidth = 4;
+      g.strokeRect(2, 2, size - 4, size - 4);
+      g.beginPath(); g.moveTo(size / 2, 0); g.lineTo(size / 2, size); g.moveTo(0, size / 2); g.lineTo(size, size / 2); g.stroke();
+      const map = new THREE.CanvasTexture(c);
+      map.wrapS = map.wrapT = THREE.RepeatWrapping; map.repeat.set(8, 8);
+      return map;
+    }
+
+    function makeMetalTextures() {
+      const size = 256;
+      const c = document.createElement('canvas'); c.width = c.height = size;
+      const g = c.getContext('2d');
+      g.fillStyle = '#222830'; g.fillRect(0, 0, size, size);
+      for (let y = 0; y < size; y++) {
+        const v = 28 + Math.floor(Math.random() * 18);
+        g.fillStyle = `rgb(${v},${v + 3},${v + 6})`;
+        g.fillRect(0, y, size, 1);
+      }
+      const map = new THREE.CanvasTexture(c);
+      map.wrapS = map.wrapT = THREE.RepeatWrapping;
+      return map;
+    }
+
+    function makeCamoTexture() {
+      const size = 256;
+      const c = document.createElement('canvas'); c.width = c.height = size;
+      const g = c.getContext('2d');
+      const colors = ['#2f3829', '#3f4a35', '#232820', '#505b42'];
+      for (let y = 0; y < size; y += 16) {
+        for (let x = 0; x < size; x += 16) {
+          g.fillStyle = colors[Math.floor(Math.random() * colors.length)];
+          g.fillRect(x, y, 16, 16);
+        }
+      }
+      const map = new THREE.CanvasTexture(c);
+      map.wrapS = map.wrapT = THREE.RepeatWrapping;
+      return map;
+    }
+
+    function makeIceTexture() {
+      const size = 256;
+      const c = document.createElement('canvas'); c.width = c.height = size;
+      const g = c.getContext('2d');
+      const grad = g.createLinearGradient(0, 0, size, size);
+      grad.addColorStop(0, '#0284c7'); grad.addColorStop(0.5, '#0ea5e9'); grad.addColorStop(1, '#38bdf8');
+      g.fillStyle = grad; g.fillRect(0, 0, size, size);
+      g.strokeStyle = 'rgba(224,242,254,0.35)'; g.lineWidth = 3;
+      for (let i = 0; i < 18; i++) {
+        g.beginPath();
+        g.moveTo(Math.random() * size, Math.random() * size);
+        g.lineTo(Math.random() * size, Math.random() * size);
+        g.stroke();
+      }
+      return new THREE.CanvasTexture(c);
+    }
+
+    function createLabelSprite(title, subtitle, accent = '#38bdf8') {
+      const c = document.createElement('canvas'); c.width = 512; c.height = 160;
+      const g = c.getContext('2d');
+      g.fillStyle = 'rgba(10,15,24,0.88)';
+      g.strokeStyle = accent; g.lineWidth = 6;
+      g.beginPath(); g.roundRect(10, 10, 492, 140, 22); g.fill(); g.stroke();
+      g.fillStyle = '#ffffff'; g.font = 'bold 42px Inter, sans-serif'; g.textAlign = 'center';
+      g.fillText(title, 256, 72);
+      g.fillStyle = accent; g.font = 'bold 26px Inter, sans-serif';
+      g.fillText(subtitle, 256, 118);
+      const tex = new THREE.CanvasTexture(c);
+      const mat = new THREE.SpriteMaterial({ map: tex, transparent: true });
+      return new THREE.Sprite(mat);
+    }
+
+    // ---------------------------------------------------------
+    // 3. ESCENA, RENDERER Y LUCES (sombras optimizadas Quest)
+    // ---------------------------------------------------------
+    const container = document.getElementById('scene-container');
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x090d14);
+    scene.fog = new THREE.FogExp2(0x090d14, 0.032);
+
+    const cameraRig = new THREE.Group();
+    scene.add(cameraRig);
+    const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.05, 80);
+    camera.position.set(0, 1.55, 0);
+    cameraRig.add(camera);
+    cameraRig.position.set(0, 0, 2.2);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.xr.enabled = true;
+    renderer.xr.setReferenceSpaceType('local-floor');
+    container.appendChild(renderer.domElement);
+
+    const hemi = new THREE.HemisphereLight(0xbde0ff, 0x1e2530, 0.9);
+    scene.add(hemi);
+
+    const keyLight = new THREE.DirectionalLight(0xeef6ff, 1.85);
+    keyLight.position.set(5, 10, 6);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(2048, 2048);
+    keyLight.shadow.camera.near = 1; keyLight.shadow.camera.far = 30;
+    keyLight.shadow.camera.left = -10; keyLight.shadow.camera.right = 10;
+    keyLight.shadow.camera.top = 10; keyLight.shadow.camera.bottom = -10;
+    keyLight.shadow.bias = -0.0004;
+    keyLight.shadow.normalBias = 0.025;
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0x7dd3fc, 0.45);
+    rimLight.position.set(-6, 5, -5);
+    scene.add(rimLight);
+
+    const concreteTex = makeConcreteTextures();
+    const metalTex = makeMetalTextures();
+    const camoTex = makeCamoTexture();
+    const iceTex = makeIceTexture();
+
+    const gunMetal = new THREE.MeshStandardMaterial({ color: 0x262c34, map: metalTex, roughness: 0.42, metalness: 0.85 });
+    const polymer = new THREE.MeshStandardMaterial({ color: 0x181c22, roughness: 0.88, metalness: 0.1 });
+
+    // Suelo principal y paredes del hangar
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(36, 36),
+      new THREE.MeshStandardMaterial({ map: concreteTex, roughness: 0.92, metalness: 0.06 })
+    );
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+
+    const wallMat = new THREE.MeshStandardMaterial({ color: 0x1a2028, map: metalTex, roughness: 0.78, metalness: 0.35 });
+    [
+      [0, 3.5, -14, 28, 7, 0.4],
+      [0, 3.5, 14, 28, 7, 0.4],
+      [-14, 3.5, 0, 0.4, 7, 28],
+      [14, 3.5, 0, 0.4, 7, 28]
+    ].forEach(([x, y, z, w, h, d]) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
+      m.position.set(x, y, z); m.receiveShadow = true; scene.add(m);
+    });
+
+    // Bloques tácticos para escalar / impulsarse estilo Gorilla Tag
+    const climbBoxes = [];
+    const blockMat = new THREE.MeshStandardMaterial({ color: 0x2d3540, map: metalTex, roughness: 0.75, metalness: 0.25 });
+    [
+      [-3.8, 0.35, -1.8, 1.4, 0.7, 1.4],
+      [-4.9, 0.7, -3.4, 1.4, 1.4, 1.4],
+      [4.2, 0.4, -2.5, 1.6, 0.8, 1.6]
+    ].forEach(([x, y, z, w, h, d]) => {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), blockMat);
+      mesh.position.set(x, y, z); mesh.castShadow = true; mesh.receiveShadow = true;
+      scene.add(mesh);
+      climbBoxes.push(new THREE.Box3().setFromObject(mesh));
+    });
+
+    // ---------------------------------------------------------
+    // 4. LOS DOS GORILAS (UNIT-01 Frost Vanguard & UNIT-02 Shadow Recon)
+    // ---------------------------------------------------------
+    function buildGorilla(variant) {
+      const isFrost = variant === 'frost';
+      const g = new THREE.Group();
+      const bodyMat = isFrost
+        ? new THREE.MeshStandardMaterial({ map: iceTex, roughness: 0.32, metalness: 0.35 })
+        : new THREE.MeshStandardMaterial({ map: camoTex, roughness: 0.86, metalness: 0.12 });
+      const armorMat = isFrost
+        ? new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.65, metalness: 0.45 })
+        : new THREE.MeshStandardMaterial({ color: 0x272d24, roughness: 0.82, metalness: 0.2 });
+      const accentColor = isFrost ? 0x38bdf8 : 0xf59e0b;
+
+      // Torso flotante (sin piernas, estilo Gorilla Tag)
+      const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.22, 0.56, 8), bodyMat);
+      torso.position.y = 1.05; torso.castShadow = true; g.add(torso);
+      const vest = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.36, 0.44), armorMat);
+      vest.position.set(0, 1.08, 0.02); vest.castShadow = true; g.add(vest);
+
+      // Cabeza + visor táctico
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.42, 0.42), bodyMat);
+      head.position.set(0, 1.56, 0.02); head.castShadow = true; g.add(head);
+      const visor = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.24, 0.05), new THREE.MeshStandardMaterial({ color: 0x05080d, roughness: 0.25, metalness: 0.8 }));
+      visor.position.set(0, 1.56, 0.22); g.add(visor);
+
+      // Ojos luminosos
+      const eyeMat = new THREE.MeshBasicMaterial({ color: accentColor });
+      [-0.08, 0.08].forEach(ex => {
+        const eye = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.1, 0.02), eyeMat);
+        eye.position.set(ex, 1.59, 0.25); g.add(eye);
+      });
+
+      if (isFrost) {
+        // Corona de hielo cibernética
+        const crownMat = new THREE.MeshStandardMaterial({ color: 0x7dd3fc, emissive: 0x0284c7, emissiveIntensity: 0.7, roughness: 0.2 });
+        const crown = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.26, 5), crownMat);
+        crown.position.set(0, 1.9, 0.02); g.add(crown);
+      } else {
+        // Casco táctico
+        const helmet = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.16, 0.48), armorMat);
+        helmet.position.set(0, 1.78, 0.01); g.add(helmet);
+      }
+
+      // Brazos largos
+      [-1, 1].forEach(side => {
+        const arm = new THREE.Group();
+        arm.position.set(side * 0.36, 1.24, 0);
+        const upper = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.48, 0.16), bodyMat);
+        upper.position.set(side * 0.14, -0.2, 0.08);
+        upper.rotation.z = side * 0.28; upper.castShadow = true; arm.add(upper);
+        const wrist = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.07, 10), armorMat);
+        wrist.position.set(side * 0.26, -0.44, 0.16); arm.add(wrist);
+        const led = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.03, 0.03), eyeMat);
+        led.position.set(side * 0.26, -0.44, 0.25); arm.add(led);
+        const hand = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.14, 0.2), bodyMat);
+        hand.position.set(side * 0.28, -0.56, 0.2); hand.castShadow = true; arm.add(hand);
+        g.add(arm);
+      });
+      return g;
+    }
+
+    const pedestals = [
+      { id: 'frost', x: -1.8, z: -2.9, title: 'UNIT-01: FROST', sub: 'TOCAR PARA EQUIPAR', color: '#38bdf8', hex: 0x38bdf8 },
+      { id: 'shadow', x: 0.2, z: -2.9, title: 'UNIT-02: SHADOW', sub: 'TOCAR PARA EQUIPAR', color: '#f59e0b', hex: 0xf59e0b }
+    ];
+    const teamButtons = [];
+
+    pedestals.forEach(p => {
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.85, 0.18, 24), new THREE.MeshStandardMaterial({ color: 0x1a2029, map: metalTex, roughness: 0.5, metalness: 0.6 }));
+      base.position.set(p.x, 0.09, p.z); base.receiveShadow = true; scene.add(base);
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.68, 0.75, 32), new THREE.MeshBasicMaterial({ color: p.hex, side: THREE.DoubleSide }));
+      ring.rotation.x = -Math.PI / 2; ring.position.set(p.x, 0.185, p.z); scene.add(ring);
+
+      const gorilla = buildGorilla(p.id);
+      gorilla.position.set(p.x, 0.18, p.z);
+      scene.add(gorilla);
+
+      // Botón físico táctico para equipar equipo
+      const btn = new THREE.Mesh(
+        new THREE.BoxGeometry(0.62, 0.2, 0.1),
+        new THREE.MeshStandardMaterial({ color: p.hex, emissive: p.hex, emissiveIntensity: 0.35, roughness: 0.35 })
+      );
+      btn.position.set(p.x, 0.92, p.z + 0.82);
+      btn.rotation.x = -0.35;
+      scene.add(btn);
+
+      const lbl = createLabelSprite(p.title, p.sub, p.color);
+      lbl.scale.set(0.95, 0.3, 1);
+      lbl.position.set(p.x, 1.18, p.z + 0.8);
+      scene.add(lbl);
+
+      teamButtons.push({ id: p.id, mesh: btn, pos: btn.position.clone(), cooldown: 0 });
+    });
+
+    // ---------------------------------------------------------
+    // 5. ARMERO TÁCTICO, ARMAS Y MIRA HOLOGRÁFICA
+    // ---------------------------------------------------------
+    const tableGroup = new THREE.Group();
+    tableGroup.position.set(2.35, 0, -2.55);
+    tableGroup.rotation.y = -0.35;
+    scene.add(tableGroup);
+
+    const tableTop = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.08, 0.85), new THREE.MeshStandardMaterial({ color: 0x1e242d, map: metalTex, roughness: 0.55, metalness: 0.55 }));
+    tableTop.position.set(0, 0.96, 0); tableTop.castShadow = true; tableTop.receiveShadow = true;
+    tableGroup.add(tableTop);
+    [[-1.15, -0.34], [1.15, -0.34], [-1.15, 0.34], [1.15, 0.34]].forEach(([lx, lz]) => {
+      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.96, 0.08), gunMetal);
+      leg.position.set(lx, 0.48, lz); leg.castShadow = true; tableGroup.add(leg);
+    });
+    tableGroup.updateMatrixWorld(true);
+    climbBoxes.push(new THREE.Box3().setFromObject(tableTop));
+
+    const headerLabel = createLabelSprite('ARMERO TÁCTICO', 'GRIP: 1 O 2 MANOS  //  B: RECARGAR', '#38bdf8');
+    headerLabel.scale.set(1.4, 0.42, 1);
+    headerLabel.position.set(0, 1.78, -0.25);
+    tableGroup.add(headerLabel);
+
+    // Botón físico Snap / Smooth Turn
+    let turnMode = 'snap';
+    const turnBtnMesh = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.16, 0.08), new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.4 }));
+    turnBtnMesh.position.set(1.05, 1.55, -0.2);
+    tableGroup.add(turnBtnMesh);
+    let turnLabel = createLabelSprite('GIRO: SNAP 45°', 'TOCAR PARA CAMBIAR', '#38bdf8');
+    turnLabel.scale.set(0.7, 0.22, 1);
+    turnLabel.position.set(1.05, 1.78, -0.2);
+    tableGroup.add(turnLabel);
+    let turnCooldown = 0;
+
+    function buildWeaponEntity(spec) {
+      const g = new THREE.Group();
+      const ledFillMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+      const ledFill = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.018, 0.14), ledFillMat);
+      const magGroup = new THREE.Group();
+      g.add(magGroup);
+
+      let muzzleZ = -0.35;
+      if (spec.id === 'pistol') {
+        const slide = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.07, 0.28), gunMetal);
+        slide.position.set(0, 0.05, -0.05); slide.castShadow = true; g.add(slide);
+        const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.12, 12), gunMetal);
+        barrel.rotation.x = Math.PI / 2; barrel.position.set(0, 0.05, -0.22); g.add(barrel);
+        const grip = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.13, 0.06), polymer);
+        grip.position.set(0, -0.03, 0.04); grip.rotation.x = 0.22; g.add(grip);
+        ledFill.position.set(0.033, 0.055, -0.04); g.add(ledFill);
+        muzzleZ = -0.29;
+      } else if (spec.id === 'smg') {
+        const body = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.11, 0.42), gunMetal);
+        body.position.set(0, 0.05, -0.06); body.castShadow = true; g.add(body);
+        const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.18, 12), gunMetal);
+        barrel.rotation.x = Math.PI / 2; barrel.position.set(0, 0.055, -0.33); g.add(barrel);
+        // Mira holográfica abierta con retícula cian luminosa
+        const holoBase = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.016, 0.085), gunMetal);
+        holoBase.position.set(0, 0.128, -0.02); g.add(holoBase);
+        [-0.026, 0.026].forEach(hx => {
+          const post = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.044, 0.04), gunMetal);
+          post.position.set(hx, 0.154, -0.02); g.add(post);
+        });
+        const holoTop = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.008, 0.04), gunMetal);
+        holoTop.position.set(0, 0.176, -0.02); g.add(holoTop);
+        const lens = new THREE.Mesh(new THREE.PlaneGeometry(0.044, 0.04), new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.22, side: THREE.DoubleSide }));
+        lens.position.set(0, 0.154, -0.02); g.add(lens);
+        const reticleDot = new THREE.Mesh(new THREE.CircleGeometry(0.0045, 10), new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide }));
+        reticleDot.position.set(0, 0.154, -0.019); g.add(reticleDot);
+        const reticleRing = new THREE.Mesh(new THREE.RingGeometry(0.011, 0.014, 16), new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85, side: THREE.DoubleSide }));
+        reticleRing.position.set(0, 0.154, -0.019); g.add(reticleRing);
+        const grip = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.14, 0.06), polymer);
+        grip.position.set(0, -0.04, 0.08); grip.rotation.x = 0.2; g.add(grip);
+        ledFill.position.set(0.043, 0.065, -0.04); g.add(ledFill);
+        muzzleZ = -0.44;
+      } else {
+        const body = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.12, 0.56), gunMetal);
+        body.position.set(0, 0.05, -0.08); body.castShadow = true; g.add(body);
+        const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.34, 12), gunMetal);
+        barrel.rotation.x = Math.PI / 2; barrel.position.set(0, 0.065, -0.48); g.add(barrel);
+        const pump = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.075, 0.16), polymer);
+        pump.position.set(0, 0.01, -0.34); g.add(pump);
+        const grip = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.15, 0.065), polymer);
+        grip.position.set(0, -0.04, 0.14); grip.rotation.x = 0.25; g.add(grip);
+        ledFill.position.set(0.048, 0.065, -0.08); g.add(ledFill);
+        muzzleZ = -0.66;
+      }
+
+      const flash = new THREE.Mesh(new THREE.ConeGeometry(0.08, 0.22, 8), new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.9 }));
+      flash.rotation.x = -Math.PI / 2; flash.position.set(0, 0.055, muzzleZ - 0.08); flash.visible = false;
+      g.add(flash);
+
+      return { group: g, magGroup, flash, muzzlePos: new THREE.Vector3(0, 0.055, muzzleZ), ledFill, ledFillMat };
+    }
+
+    const WEAPON_SPECS = [
+      { id: 'pistol', name: 'Pistola G-90', maxAmmo: 12, reloadTime: 1.25, fireRate: 0.2, x: -0.78, sound: 'pistol' },
+      { id: 'smg', name: 'Subfusil Vector-X', maxAmmo: 28, reloadTime: 1.45, fireRate: 0.09, x: 0, sound: 'smg' },
+      { id: 'shotgun', name: 'Escopeta Shutdown-12', maxAmmo: 8, reloadTime: 1.65, fireRate: 0.45, x: 0.78, sound: 'shotgun' }
+    ];
+
+    const weapons = WEAPON_SPECS.map(spec => {
+      const built = buildWeaponEntity(spec);
+      const homePos = new THREE.Vector3(spec.x, 1.12, 0.02);
+      const homeRot = new THREE.Euler(0, Math.PI * 0.5, -0.12);
+      built.group.position.copy(homePos);
+      built.group.rotation.copy(homeRot);
+      tableGroup.add(built.group);
+
+      const nameTag = createLabelSprite(spec.name, 'GRIP PARA AGARRAR', spec.id === 'shotgun' ? '#f59e0b' : '#38bdf8');
+      nameTag.scale.set(0.46, 0.46, 1);
+      nameTag.position.set(spec.x, 1.42, 0.02);
+      tableGroup.add(nameTag);
+
+      return {
+        ...spec, mesh: built.group, nameTag, magGroup: built.magGroup, flash: built.flash,
+        muzzlePos: built.muzzlePos, ledFill: built.ledFill, ledFillMat: built.ledFillMat,
+        homeParent: tableGroup, homePos, homeRot, ammo: spec.maxAmmo, reloading: false,
+        reloadProgress: 0, lastShot: 0, flashTimer: 0, recoil: 0, recoilPitch: 0,
+        primaryHand: null, supportHand: null
+      };
+    });
+
+    // Blancos tácticos
+    const shootableObjects = [floor];
+    [-3, -1.2, 0.6, 2.4, 4.2].forEach(bx => {
+      const stand = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.4, 8), gunMetal);
+      stand.position.set(bx, 0.7, -8.5); scene.add(stand);
+      const target = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.05, 24), new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.7 }));
+      target.rotation.x = Math.PI / 2; target.position.set(bx, 1.45, -8.46); target.castShadow = true; scene.add(target);
+      const bull = new THREE.Mesh(new THREE.CircleGeometry(0.14, 16), new THREE.MeshBasicMaterial({ color: 0x0ea5e9 }));
+      bull.position.set(bx, 1.45, -8.43); scene.add(bull);
+      shootableObjects.push(target, bull);
+    });
+
+    // Raycaster y pool de agujeros de bala
+    const raycaster = new THREE.Raycaster();
+    const bulletHoleGeo = new THREE.CircleGeometry(0.028, 10);
+    const bulletHoleMat = new THREE.MeshBasicMaterial({ color: 0x0a0a0c, polygonOffset: true, polygonOffsetFactor: -2, side: THREE.DoubleSide });
+    const sparkGeo = new THREE.SphereGeometry(0.035, 6, 6);
+    const sparkMat = new THREE.MeshBasicMaterial({ color: 0xfde68a });
+    const bulletHoles = [];
+    const activeSparks = [];
+
+    function spawnBulletImpact(point, normal) {
+      const hole = new THREE.Mesh(bulletHoleGeo, bulletHoleMat);
+      hole.position.copy(point).addScaledVector(normal, 0.008);
+      hole.lookAt(point.clone().add(normal));
+      scene.add(hole);
+      bulletHoles.push(hole);
+      if (bulletHoles.length > 80) {
+        const old = bulletHoles.shift();
+        scene.remove(old);
+      }
+
+      const spark = new THREE.Mesh(sparkGeo, sparkMat);
+      spark.position.copy(point).addScaledVector(normal, 0.02);
+      scene.add(spark);
+      activeSparks.push({ mesh: spark, life: 0.09 });
+    }
+
+    // ---------------------------------------------------------
+    // 6. MANDOS VR (inputSource vinculado directamente, SIN cruzar)
+    // ---------------------------------------------------------
+    const HAND_RADIUS = 0.13;
+    // Offset negativo para el rig: baja tu altura para que el suelo visual (y = 0) te quede a la cintura parado normal
+    const WAIST_FLOOR_OFFSET = -0.68;
+    const vrHands = [];
+    let currentSkin = 'frost';
+    const playerVel = new THREE.Vector3();
+    let snapReady = true;
+
+    function buildHandVisual(skin) {
+      const isFrost = skin === 'frost';
+      const group = new THREE.Group();
+      const mat = isFrost
+        ? new THREE.MeshStandardMaterial({ map: iceTex, roughness: 0.3, metalness: 0.3 })
+        : new THREE.MeshStandardMaterial({ map: camoTex, roughness: 0.85, metalness: 0.12 });
+      const palm = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.08, 0.14), mat);
+      palm.castShadow = true; group.add(palm);
+      const forearm = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.09, 0.28), mat);
+      forearm.position.set(0, 0, 0.2); forearm.castShadow = true; group.add(forearm);
+      const band = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.04, 12), new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.6 }));
+      band.rotation.x = Math.PI / 2; band.position.set(0, 0, 0.11); group.add(band);
+      const led = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.018, 0.018), new THREE.MeshBasicMaterial({ color: isFrost ? 0x38bdf8 : 0xf59e0b }));
+      led.position.set(0, 0.055, 0.11); group.add(led);
+      return group;
+    }
+
+    function applyPlayerSkin(skin) {
+      currentSkin = skin;
+      vrHands.forEach(h => {
+        if (h.visual) h.controller.remove(h.visual);
+        h.visual = buildHandVisual(skin);
+        h.controller.add(h.visual);
+      });
+      AudioFX.playSelect();
+    }
+
+    [0, 1].forEach(idx => {
+      const controller = renderer.xr.getController(idx);
+      cameraRig.add(controller);
+      const handObj = {
+        idx, controller, source: null, handedness: idx === 0 ? 'right' : 'left',
+        visual: null, prevWorldPos: new THREE.Vector3(), hasPrev: false,
+        wasTouching: false, prevGrip: false, prevTrigger: false, prevB: false,
+        heldWeapon: null, supportWeapon: null
+      };
+      controller.addEventListener('connected', e => {
+        handObj.source = e.data;
+        if (e.data && e.data.handedness) handObj.handedness = e.data.handedness;
+      });
+      controller.addEventListener('disconnected', () => {
+        handObj.source = null;
+      });
+      vrHands.push(handObj);
+    });
+    applyPlayerSkin('frost');
+
+    function pulseHand(hand, intensity = 0.4, duration = 40) {
+      const gp = hand.source && hand.source.gamepad;
+      if (gp && gp.hapticActuators && gp.hapticActuators[0]) {
+        gp.hapticActuators[0].pulse(intensity, duration).catch(() => {});
+      }
+    }
+
+    function startReload(w) {
+      if (w.reloading || w.ammo >= w.maxAmmo) return;
+      w.reloading = true;
+      w.reloadProgress = 0;
+      AudioFX.playReload(0);
+    }
+
+    function fireWeapon(w, now) {
+      if (w.reloading || now - w.lastShot < w.fireRate) return;
+      if (w.ammo <= 0) { startReload(w); return; }
+      w.lastShot = now;
+      w.ammo--;
+      w.flashTimer = 0.05;
+      const twoHanded = !!w.supportHand;
+      w.recoil = Math.min(0.14, w.recoil + (twoHanded ? 0.018 : 0.075));
+      w.recoilPitch = Math.min(0.45, w.recoilPitch + (twoHanded ? 0.03 : 0.19));
+      AudioFX.playShot(w.sound);
+      if (w.primaryHand) pulseHand(w.primaryHand, twoHanded ? 0.35 : 0.78, 55);
+
+      // Raycast para dejar agujeros de bala reales en blancos/suelo
+      const origin = w.muzzlePos.clone().applyMatrix4(w.mesh.matrixWorld);
+      const baseDir = new THREE.Vector3(0, 0, -1).applyQuaternion(w.mesh.getWorldQuaternion(new THREE.Quaternion())).normalize();
+      const pellets = w.id === 'shotgun' ? 5 : 1;
+      for (let i = 0; i < pellets; i++) {
+        const dir = baseDir.clone();
+        if (w.id === 'shotgun') {
+          dir.x += (Math.random() - 0.5) * 0.08;
+          dir.y += (Math.random() - 0.5) * 0.08;
+          dir.normalize();
+        }
+        raycaster.set(origin, dir);
+        const hits = raycaster.intersectObjects(shootableObjects, false);
+        if (hits.length > 0 && hits[0].face) {
+          const hit = hits[0];
+          const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+          spawnBulletImpact(hit.point, n);
+        }
+      }
+
+      if (w.ammo <= 0) startReload(w);
+    }
+
+    // ---------------------------------------------------------
+    // 7. BOTÓN ENTRAR EN VR (WebXR)
+    // ---------------------------------------------------------
+    const vrBtn = document.getElementById('vr-btn');
+    const vrStatus = document.getElementById('vr-status');
+    const vrOverlay = document.getElementById('vr-overlay');
+    let currentSession = null;
+
+    if ('xr' in navigator) {
+      navigator.xr.isSessionSupported('immersive-vr').then(supported => {
+        if (supported) {
+          vrStatus.textContent = 'Meta Quest detectado // Listo para entrar en VR';
+          vrStatus.className = 'mt-4 text-xs text-emerald-400 font-semibold';
+        } else {
+          vrStatus.textContent = 'Abre este HTML en el navegador de tu Meta Quest para entrar en VR.';
+          vrBtn.disabled = false;
+        }
+      }).catch(() => {
+        vrStatus.textContent = 'Abre este HTML en tu Meta Quest para iniciar VR.';
+      });
+    } else {
+      vrStatus.textContent = 'WebXR no disponible en este navegador.';
+    }
+
+    vrBtn.addEventListener('click', async () => {
+      AudioFX.unlock();
+      if (!navigator.xr) {
+        showToast('WebXR no está disponible en este navegador.');
+        return;
+      }
+      if (currentSession) {
+        await currentSession.end();
+        return;
+      }
+      try {
+        currentSession = await navigator.xr.requestSession('immersive-vr', {
+          optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+        });
+        await renderer.xr.setSession(currentSession);
+        vrOverlay.classList.add('hidden');
+        currentSession.addEventListener('end', () => {
+          currentSession = null;
+          vrOverlay.classList.remove('hidden');
+        });
+      } catch (err) {
+        showToast('No se pudo iniciar VR: ' + (err.message || err));
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // ---------------------------------------------------------
+    // 8. LOOP PRINCIPAL (Locomoción Gorilla Tag + Armas 1/2 manos)
+    // ---------------------------------------------------------
+    const clock = new THREE.Clock();
+    const tmpPos = new THREE.Vector3();
+    const tmpPos2 = new THREE.Vector3();
+
+    function animate() {
+      const dt = Math.min(0.05, clock.getDelta());
+      const now = clock.elapsedTime;
+      if (turnCooldown > 0) turnCooldown -= dt;
+
+      let pushedThisFrame = false;
+
+      vrHands.forEach(hand => {
+        const gp = hand.source && hand.source.gamepad;
+        hand.controller.getWorldPosition(tmpPos);
+        const worldPos = tmpPos.clone();
+
+        // 1. Botones físicos de equipo
+        for (const tb of teamButtons) {
+          if (tb.cooldown > 0) tb.cooldown -= dt;
+          if (tb.cooldown <= 0 && worldPos.distanceTo(tb.pos) < 0.34) {
+            tb.cooldown = 0.7;
+            applyPlayerSkin(tb.id);
+            pulseHand(hand, 0.5, 45);
+          }
+        }
+
+        // 2. Botón Snap / Smooth Turn
+        const turnWorld = new THREE.Vector3();
+        turnBtnMesh.getWorldPosition(turnWorld);
+        if (turnCooldown <= 0 && worldPos.distanceTo(turnWorld) < 0.28) {
+          turnCooldown = 0.6;
+          turnMode = turnMode === 'snap' ? 'smooth' : 'snap';
+          tableGroup.remove(turnLabel);
+          turnLabel = createLabelSprite(turnMode === 'snap' ? 'GIRO: SNAP 45°' : 'GIRO: SMOOTH TURN', 'TOCAR PARA CAMBIAR', '#38bdf8');
+          turnLabel.scale.set(0.7, 0.22, 1);
+          turnLabel.position.set(1.05, 1.78, -0.2);
+          tableGroup.add(turnLabel);
+          AudioFX.playSelect();
+          pulseHand(hand, 0.4, 35);
+        }
+
+        // 3. Controles del mando (Grip / Trigger / B / Joystick giro)
+        if (gp) {
+          const grip = gp.buttons[1] ? gp.buttons[1].pressed : false;
+          const trigger = gp.buttons[0] ? gp.buttons[0].pressed : false;
+          const btnB = gp.buttons[5] ? gp.buttons[5].pressed : false;
+
+          // Agarrar arma (primera mano = primaryHand, segunda = supportHand)
+          if (grip && !hand.prevGrip) {
+            let closest = null, minD = 0.38;
+            for (const w of weapons) {
+              const wp = new THREE.Vector3();
+              w.mesh.getWorldPosition(wp);
+              const d = wp.distanceTo(worldPos);
+              if (d < minD) { minD = d; closest = w; }
+            }
+            if (closest) {
+              if (!closest.primaryHand) {
+                closest.primaryHand = hand;
+                hand.heldWeapon = closest;
+                scene.attach(closest.mesh);
+                AudioFX.playGrab();
+                pulseHand(hand, 0.35, 30);
+              } else if (closest.primaryHand !== hand && !closest.supportHand) {
+                closest.supportHand = hand;
+                hand.supportWeapon = closest;
+                AudioFX.playGrab();
+                pulseHand(hand, 0.25, 25);
+              }
+            }
+          }
+
+          // Soltar arma
+          if (!grip && hand.prevGrip) {
+            if (hand.heldWeapon) {
+              const w = hand.heldWeapon;
+              w.primaryHand = null;
+              if (w.supportHand) { w.supportHand.supportWeapon = null; w.supportHand = null; }
+              hand.heldWeapon = null;
+            }
+            if (hand.supportWeapon) {
+              hand.supportWeapon.supportHand = null;
+              hand.supportWeapon = null;
+            }
+          }
+
+          // Solo la mano principal dispara
+          if (trigger && hand.heldWeapon) {
+            fireWeapon(hand.heldWeapon, now);
+          }
+
+          // Recarga manual con botón B
+          if (btnB && !hand.prevB && hand.heldWeapon) {
+            startReload(hand.heldWeapon);
+          }
+
+          // Giro Snap / Smooth Turn en stick derecho
+          if (hand.handedness === 'right' && gp.axes.length >= 4) {
+            const ax = gp.axes[2];
+            if (turnMode === 'snap') {
+              if (Math.abs(ax) > 0.7 && snapReady) {
+                cameraRig.rotation.y -= Math.sign(ax) * (Math.PI / 4);
+                snapReady = false;
+              } else if (Math.abs(ax) < 0.25) {
+                snapReady = true;
+              }
+            } else if (Math.abs(ax) > 0.18) {
+              cameraRig.rotation.y -= ax * 2.1 * dt;
+            }
+          }
+
+          hand.prevGrip = grip;
+          hand.prevTrigger = trigger;
+          hand.prevB = btnB;
+        }
+
+        // 4. Locomoción Gorilla Tag con hitbox completa de mano (palma + dedos)
+        if (hand.hasPrev && dt > 0) {
+          const handVel = worldPos.clone().sub(hand.prevWorldPos).divideScalar(dt);
+          const handQuat = new THREE.Quaternion();
+          hand.controller.getWorldQuaternion(handQuat);
+          const sampleOffsets = [
+            new THREE.Vector3(0, -0.02, 0),
+            new THREE.Vector3(0, -0.03, -0.11),
+            new THREE.Vector3(-0.04, -0.03, -0.09),
+            new THREE.Vector3(0.04, -0.03, -0.09),
+            new THREE.Vector3(0, -0.02, 0.1)
+          ];
+          let touching = false;
+          let pushUp = 0;
+
+          for (const off of sampleOffsets) {
+            const p = off.clone().applyQuaternion(handQuat).add(worldPos);
+            // Hitbox real del suelo visual (y = 0)
+            if (p.y < HAND_RADIUS) {
+              touching = true;
+              pushUp = Math.max(pushUp, HAND_RADIUS - p.y);
+            }
+            for (const box of climbBoxes) {
+              const ex = box.clone().expandByScalar(HAND_RADIUS * 0.45);
+              if (ex.containsPoint(p)) {
+                touching = true;
+                if (p.y < ex.max.y && (ex.max.y - p.y) < 0.25) {
+                  pushUp = Math.max(pushUp, ex.max.y - p.y);
+                }
+              }
+            }
+          }
+
+          if (pushUp > 0.001) {
+            cameraRig.position.y += pushUp;
+            if (playerVel.y < 0) playerVel.y = 0;
+          }
+
+          if (touching) {
+            if (!hand.wasTouching) {
+              const spd = handVel.length();
+              AudioFX.playHandImpact(spd);
+              pulseHand(hand, Math.min(0.68, 0.16 + spd * 0.12), 38);
+            }
+            const push = handVel.clone().multiplyScalar(-1.15);
+            if (handVel.length() > 0.35 && push.y >= -0.25) {
+              const boost = Math.min(7.5, push.length());
+              playerVel.addScaledVector(push.normalize(), boost * 0.42);
+              if (playerVel.length() > 8.0) playerVel.setLength(8.0);
+              pushedThisFrame = true;
+            } else {
+              // Fricción firme cuando la mano está apoyada (sin efecto hielo)
+              playerVel.x *= Math.pow(0.0015, dt);
+              playerVel.z *= Math.pow(0.0015, dt);
+            }
+          }
+          hand.wasTouching = touching;
+        }
+
+        hand.prevWorldPos.copy(worldPos);
+        hand.hasPrev = true;
+      });
+
+      // Gravedad y fricción del rig (agarre firme en el suelo, sin patinar en hielo)
+      if (!pushedThisFrame) playerVel.y -= 9.5 * dt;
+      cameraRig.position.addScaledVector(playerVel, dt);
+      if (cameraRig.position.y < WAIST_FLOOR_OFFSET) {
+        cameraRig.position.y = WAIST_FLOOR_OFFSET;
+        playerVel.y = 0;
+        playerVel.x *= Math.pow(0.002, dt);
+        playerVel.z *= Math.pow(0.002, dt);
+      }
+
+      // Actualizar armas (agarre 1 o 2 manos, etiquetas flotantes, recarga y flash)
+      weapons.forEach(w => {
+        if (w.nameTag) w.nameTag.visible = !w.primaryHand;
+        if (w.primaryHand) {
+          w.primaryHand.controller.getWorldPosition(tmpPos);
+          w.mesh.position.copy(tmpPos);
+          if (w.supportHand) {
+            w.supportHand.controller.getWorldPosition(tmpPos2);
+            w.mesh.lookAt(tmpPos2);
+            w.mesh.rotateY(Math.PI);
+          } else {
+            w.primaryHand.controller.getWorldQuaternion(w.mesh.quaternion);
+          }
+          // Retroceso físico
+          w.mesh.translateZ(w.recoil);
+          w.mesh.rotateX(w.recoilPitch);
+        } else {
+          if (w.mesh.parent !== w.homeParent) w.homeParent.attach(w.mesh);
+          w.mesh.position.lerp(w.homePos, Math.min(1, dt * 8));
+          w.mesh.rotation.x += (w.homeRot.x - w.mesh.rotation.x) * dt * 8;
+          w.mesh.rotation.y += (w.homeRot.y - w.mesh.rotation.y) * dt * 8;
+          w.mesh.rotation.z += (w.homeRot.z - w.mesh.rotation.z) * dt * 8;
+        }
+
+        w.recoil = Math.max(0, w.recoil - dt * 0.45);
+        w.recoilPitch = Math.max(0, w.recoilPitch - dt * 1.4);
+
+        if (w.flashTimer > 0) {
+          w.flashTimer -= dt;
+          w.flash.visible = w.flashTimer > 0;
+        }
+
+        if (w.reloading) {
+          w.reloadProgress += dt / w.reloadTime;
+          w.ledFillMat.color.setHex(0xf59e0b);
+          if (w.reloadProgress >= 1) {
+            w.reloading = false;
+            w.ammo = w.maxAmmo;
+            w.reloadProgress = 0;
+            w.ledFillMat.color.setHex(0x38bdf8);
+            AudioFX.playReload(2);
+          }
+        }
+      });
+
+      // Actualizar chispas de impacto
+      for (let i = activeSparks.length - 1; i >= 0; i--) {
+        activeSparks[i].life -= dt;
+        if (activeSparks[i].life <= 0) {
+          scene.remove(activeSparks[i].mesh);
+          activeSparks.splice(i, 1);
+        }
+      }
+
+      renderer.render(scene, camera);
+    }
+
+    renderer.setAnimationLoop(animate);
+  })();
+  </script>
+</body>
+</html>
